@@ -1,0 +1,12 @@
+{
+  "source": "fixtures/synthetic/ksat/helios-week.csv",
+  "gsda_commit": "21fe9a205c26ae861f5b4f455a2b3f4900d2a088",
+  "rows": [
+    {
+      "contact_id": "ksat:KS-20270118T014727-SVALSAT-2",
+      "time_zone": "Europe/Oslo",
+      "aos": "2027-01-18T02:47:27",
+      "los": "2027-01-18T02:49:52"
+    }
+  ]
+}
