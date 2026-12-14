@@ -14,7 +14,14 @@ from datetime import datetime, timedelta
 from gsda.models import CanonicalDataset, GroundStation, LinkEvent, Overlap, OverlapKind
 from gsda.sites import resolve_site
 
-from sire.assumptions import IMAGING_RATE_BPS, PRODUCT_SLA_SECONDS, along_track_m
+from sire.assumptions import (
+    IMAGING_RATE_BPS,
+    MIN_LOCKED_EB_N0_DB,
+    NOMINAL_PLAYBACK_FRACTION,
+    ONE_SHOT_PLAYBACK,
+    PRODUCT_SLA_SECONDS,
+    along_track_m,
+)
 from sire.facts import (
     Member,
     PassGroup,
@@ -84,69 +91,95 @@ def _duplicate(
     alloc: Alloc,
 ) -> Incident | None:
     del dataset
-    booked = [group for group in groups if group.double_booked()]
-    if not booked:
+    paid = [group for group in groups if group.double_booked()]
+    plans = [group for group in groups if group.plan_matched()]
+    low = [group for group in groups if group.commercial_pair() and group.below_booking_minimum()]
+    if not paid and not plans and not low:
         return None
     identify = alloc
-    started = min(physical_report(group).aos for group in booked)
-    ended = max(physical_report(group).los for group in booked)
-    open_groups = [group for group in booked if not group.executed()]
-    counts = Counter(group.booked_site() for group in booked)
-    site_phrase = _join_counts(counts)
-    summary = (
-        f"{len(booked)} passes booked on two networks ({site_phrase}). "
-        f"{len(open_groups)} are still in the future as of the export."
+    span = paid or plans or low
+    started = min(physical_report(group).aos for group in span)
+    ended = max(physical_report(group).los for group in span)
+    open_groups = [group for group in paid if not group.executed()]
+    site_phrase = _join_counts(Counter(group.booked_site() for group in paid))
+    open_verb = "is" if len(open_groups) == 1 else "are"
+    paid_sentence = (
+        f"{len(paid)} passes paid on two commercial networks ({site_phrase}). "
+        f"{len(open_groups)} {open_verb} still in the future as of the export."
+        if paid
+        else "No pass was paid on two commercial networks."
     )
-    lines = [_duplicate_line(group) for group in booked]
+    plan_sentence = (
+        f"{len(plans)} passes are the operator plan matched to one booking, at no second cost."
+    )
+    low_sentence = (
+        f"{len(low)} commercial pair"
+        f"{'s are' if len(low) != 1 else ' is'} below the booking minimum "
+        "and not counted as paid twice."
+        if low
+        else ""
+    )
+    summary = " ".join(part for part in (paid_sentence, plan_sentence, low_sentence) if part)
     return Incident(
         id=identify("duplicate-booking", started),
         kind="duplicate_booking",
         severity="open" if open_groups else "closed",
-        title="Same pass booked on two networks",
+        title="Commercial double bookings, and plan rows that are not",
         summary=summary,
         started_at=started,
         ended_at=ended,
-        satellites=_names(booked),
+        satellites=_names(paid + plans + low),
         root_cause=(
-            "The CCSDS plan, the KSAT portal, and AWS were not de-duplicated. "
-            "A second booking of the same visibility is one physical pass with two invoices."
+            "A second invoice is two commercial networks on one visibility. "
+            "The CCSDS file is the operator's own plan (originator HELIOS-OPS). "
+            "Where that plan matches the KSAT booking on the same antenna, Svalbard "
+            "has one network and one reservation, not two. "
+            "A pass under the duration or elevation minimum is not counted either."
         ),
         contributing_factors=[
-            "gsda calls it a possible_duplicate when the providers differ, the site matches, "
-            "and the shared time is at least 80% of the shorter window.",
-            "Beginning-of-track leads AOS by 30-90 s, and an AWS reservation is inset from "
-            "the geometric window. Those offsets still match as one pass.",
-            "Station records stay per network, so the duplicate is visible only after the merge.",
+            "gsda's possible_duplicate is any two providers, same site, overlap at least "
+            "80% of the shorter window. That match is necessary and not sufficient for a second invoice.",
+            "Beginning-of-track leads AOS by 30-90 s. That offset still matches as one pass.",
+            plan_sentence,
+            low_sentence or "Every commercial pair meets the booking minimum.",
         ],
         impact_prose=(
-            f"{len(booked)} physical passes were committed on two networks. "
-            f"{len(booked) - len(open_groups)} have an execution report. "
+            f"{len(paid)} passes carry two commercial bookings. "
+            f"{len(paid) - len(open_groups)} of those have an execution report. "
             f"{len(open_groups)} can still be cancelled on one network. "
-            "The money is the duplicate itself. Bytes are a separate incident, "
-            "and only where a report is failed or partial."
+            f"{len(plans)} plan/portal matches add no cost. "
+            "Bytes are a separate incident, and only where a report is failed or partial."
         ),
         fix=(
-            "Book each visibility on one network. Before paying the second provider, "
-            "match the request to an existing pass group: same spacecraft, same site, "
-            "overlap at least 80% of the shorter window."
+            "Book each visibility on one commercial network. Do not treat the operator "
+            "plan and the portal confirmation as two purchases. Drop any second booking "
+            "that is under the duration or elevation minimum before it is invoiced."
         ),
         impact=Impact(
-            double_booked_passes=len(booked),
+            double_booked_passes=len(paid),
             double_booked_open=len(open_groups),
         ),
         timeline=[
             TimelineEntry(
                 at=started,
-                text=f"First double-booked pass, {booked[0].satellite_name}.",
+                text=(
+                    f"First pass in this set, {span[0].satellite_name}."
+                    if not paid
+                    else f"First paid-twice pass, {paid[0].satellite_name}."
+                ),
             ),
             TimelineEntry(
                 at=ended,
-                text=f"Last double-booked window ends. {len(open_groups)} have not executed.",
+                text=f"Last window in this set ends. {len(open_groups)} paid-twice passes have not executed.",
             ),
         ],
-        lines=lines,
+        lines=[_duplicate_line(group) for group in paid],
         line_heading="Passes paid twice",
-        evidence=sorted(contact_id for group in booked for contact_id in group.contact_ids),
+        secondary_lines=[_duplicate_line(group) for group in plans],
+        secondary_heading="Plan matched to booking, no cost",
+        evidence=sorted(
+            contact_id for group in paid + plans + low for contact_id in group.contact_ids
+        ),
     )
 
 
@@ -185,11 +218,8 @@ def _one_disagreement(
         late = max(0.0, late)
     failed = lost[0]
     samples = _link_samples(dataset, failed.contact_id)
-    locked = [
-        event
-        for event in dataset.link_events
-        if event.carrier_locked is True and event.rssi_dbm is not None
-    ]
+    locked = [event for event in dataset.link_events if _plausible_lock(event)]
+    flagged_locks = [event for event in dataset.link_events if _implausible_lock(event)]
     start_delta, end_delta = _window_delta(physical, failed)
     summary_hold = (
         f" The product is still held, {human_delay(late)} past a 4 h SLA."
@@ -220,10 +250,18 @@ def _one_disagreement(
         strongest_open = max(event.rssi_dbm for event in samples if event.rssi_dbm is not None)
         delta = weakest_locked - strongest_open
         factors.append(
-            f"Unlocked RSSI is {strongest_open:.0f} dBm. The weakest locked sample in the "
-            f"file is {weakest_locked:.0f} dBm, {delta:.0f} dB stronger, on a lower pass "
-            "the next day. X-band weather does not open a gap that large. The transmitter "
-            "was on: the other aperture at the same site took the pass."
+            f"Unlocked RSSI is {strongest_open:.0f} dBm. Locked samples at or above "
+            f"{MIN_LOCKED_EB_N0_DB:.0f} dB Eb/N0 are {delta:.0f} dB stronger "
+            f"({weakest_locked:.0f} dBm). X-band weather does not open a gap that large. "
+            "Both dishes at one site sit inside the ground footprint of a steered beam "
+            "at this altitude, so the spacecraft antenna did not hide the carrier from one of them."
+        )
+    if flagged_locks:
+        lowest = min(event.eb_n0_db for event in flagged_locks if event.eb_n0_db is not None)
+        factors.append(
+            f"{len(flagged_locks)} sample(s) are marked locked with Eb/N0 down to "
+            f"{lowest:.1f} dB, below {MIN_LOCKED_EB_N0_DB:.0f} dB. They are flagged and "
+            "not used. A coded link at this rate does not close there."
         )
     if _monotonic_elevation(samples):
         factors.append(
@@ -251,12 +289,15 @@ def _one_disagreement(
         ended_at=max(member.los for member in group.members),
         satellites=[group.satellite_name],
         root_cause=(
-            f"One X-band pass was booked twice at {failed.site_name}. "
-            f"{provider_short(physical.provider)} {physical.station_label} received "
-            f"{amount(recovered)}. {provider_short(failed.provider)} "
-            f"{failed.station_label} stayed on noise "
+            f"One visibility at {failed.site_name} was booked on "
+            f"{provider_short(physical.provider)} and {provider_short(failed.provider)}. "
+            f"{provider_short(physical.provider)} received {amount(recovered)}. "
+            f"{provider_short(failed.provider)} reported no carrier "
             f"({failed.reason or 'no carrier'}). "
-            "A directional X-band antenna does not illuminate two dishes at one site."
+            "Both dishes are inside the ground footprint of a steered X-band beam, "
+            "so this is not the spacecraft choosing one aperture. "
+            "The supported causes are an AWS mission-profile error "
+            "(center frequency, polarization, or Doppler/TLE) or AWS pointing."
         ),
         contributing_factors=factors,
         impact_prose=(
@@ -271,7 +312,8 @@ def _one_disagreement(
             f"Drop the second booking before the schedule is released. "
             f"For this pass, close the {provider_short(failed.provider)} failure against "
             f"the {provider_short(physical.provider)} file and release the product. "
-            "There is no second copy of the data to recover."
+            "Check the AWS profile against the frequency, polarization, and Doppler "
+            "that the other network locked, then release the file that was received."
         ),
         impact=Impact(
             accounted_loss_bytes=accounted,
@@ -319,17 +361,20 @@ def _one_shortfall(
     group0, first = rows[0]
     last = rows[-1][1]
     accounted = sum(member.accounted_loss() for _group, member in rows)
+    physical = sum(member.physical_loss() for _group, member in rows)
     frame = all(member.reason and "frame sync" in member.reason.lower() for _g, member in rows)
-    gaps = [(member, member.accounted_loss(), _gap_s(member)) for _g, member in rows]
+    gaps = [(member, member.physical_loss(), member.hole_seconds()) for _g, member in rows]
     gap_text = " and ".join(
         f"{gap:.1f} s on the {clock(member.aos)} pass" for member, _lost, gap in gaps
     )
     portal = first.reason or "partial playback"
     noun = "lost frame sync" if frame else "played back short"
+    fate = "missing" if ONE_SHOT_PLAYBACK else "late"
     summary = (
         f"{group0.satellite_name} {noun} on {first.station_label}"
         f"{' twice' if len(rows) > 1 else ''}. "
-        f"The files are short {gb(accounted)}."
+        f"Below the {NOMINAL_PLAYBACK_FRACTION:.0%} nominal, the files are short "
+        f"{gb(physical)} ({fate})."
     )
     if len(rows) == 1:
         neighbor = "This is a single partial report on that antenna."
@@ -344,9 +389,11 @@ def _one_shortfall(
     distances = []
     for member, lost, gap in gaps:
         collect_s = lost * 8.0 / IMAGING_RATE_BPS
+        full_gap = member.accounted_loss() * 8.0 / member.rate_bps if member.rate_bps else 0.0
         distances.append(
-            f"{clock(member.aos)} is {gap:.1f} s at {rate(member.rate_bps or 0)} "
-            f"({amount(lost)}; about {collect_s:.0f} s of collect, "
+            f"{clock(member.aos)} is {gap:.1f} s below nominal at {rate(member.rate_bps or 0)} "
+            f"({amount(lost)}; the full-rate gap is {full_gap:.1f} s, {amount(member.accounted_loss())}; "
+            f"about {collect_s:.0f} s of collect, "
             f"{along_track_m(lost) / 1000:.0f} km along track if the SSR rate in the "
             "assumptions is right)"
         )
@@ -359,7 +406,10 @@ def _one_shortfall(
     for member, lost, gap in gaps:
         said = ""
         if member.reason and "90" in member.reason:
-            said = f" Portal text says 90 s; the bytes are {gap:.1f} s at the information rate."
+            said = (
+                f" Portal text says 90 s. Below the nominal playback fraction the "
+                f"bytes are {gap:.1f} s at the information rate."
+            )
         timeline.append(
             TimelineEntry(
                 at=member.aos,
@@ -374,7 +424,7 @@ def _one_shortfall(
                 text=(
                     f"LOS, {member.status}, received {amount(float(member.volume_bytes or 0))} "
                     f"of {amount(member.rate_bps * member.duration_s / 8.0 if member.rate_bps else 0)}. "
-                    f"Short by {amount(lost)}.{said}"
+                    f"Short by {amount(lost)} below the {NOMINAL_PLAYBACK_FRACTION:.0%} nominal.{said}"
                 ),
             )
         )
@@ -390,10 +440,10 @@ def _one_shortfall(
         root_cause=(
             f"{len(rows)} partial playback"
             f"{'s' if len(rows) > 1 else ''} on {first.station_label}. "
-            f"Portal text: {portal}. The byte shortfall matches a hard gap of {gap_text} "
-            "at the information rate, with the rest of each window at full rate. "
-            "The byte total alone would also fit a lower rate for the whole pass. "
-            "The portal text is what calls it one frame-sync hole."
+            f"Portal text: {portal}. Against a full-rate window that text is longer than "
+            f"the byte hole. Below the {NOMINAL_PLAYBACK_FRACTION:.0%} nominal used by "
+            f"successful passes, the shortfall is {gap_text}. "
+            "The portal sentence is what calls each one a frame-sync hole."
             if frame
             else (
                 f"{len(rows)} playback"
@@ -413,11 +463,17 @@ def _one_shortfall(
             "reacquisition stay both possible.",
         ],
         impact_prose=(
-            f"Physical loss and accounted loss are the same {gb(accounted)}. "
+            f"gsda counts {gb(accounted)} by subtracting received bytes from a full-rate window. "
+            f"Actually {fate} is {gb(physical)}, the shortfall below "
+            f"{NOMINAL_PLAYBACK_FRACTION:.0%} of that window. "
             + ". ".join(distances)
-            + ". Counted as missing, not delayed, because X-band playback is one-shot. "
-            "If this mission actually retransmits, the bytes are late rather than gone. "
-            "Nothing in the timeline is a second copy of these passes."
+            + ". "
+            + (
+                "ONE_SHOT_PLAYBACK is on, so this is missing. Most missions retransmit; "
+                "with that constant off the same bytes would be late."
+                if ONE_SHOT_PLAYBACK
+                else "ONE_SHOT_PLAYBACK is off, so this is late, not missing. The recorder can replay it."
+            )
         ),
         fix=(
             f"Pull the {first.station_label} receiver log and {group0.satellite_name} "
@@ -426,7 +482,7 @@ def _one_shortfall(
         ),
         impact=Impact(
             accounted_loss_bytes=accounted,
-            physical_loss_bytes=accounted,
+            physical_loss_bytes=physical if ONE_SHOT_PLAYBACK else 0.0,
         ),
         timeline=timeline,
         lines=[
@@ -503,7 +559,16 @@ def _maintenance(
                         if lead > 0
                         else ". "
                     )
-                    + f"The outage covers {physical_s:.0f} s of that visibility."
+                    + f"The outage record covers {physical_s:.0f} s of that visibility. "
+                    + (
+                        f"{provider_short(physical.provider)} then completed the contact"
+                        + (f" with {amount(volume)}" if volume is not None else "")
+                        + ". The aperture was not inhibited, so the UNALLOCATED row is the "
+                        "stale record: its end was not brought back to the release. "
+                        "This is not a measured RF hole."
+                        if physical.status == "completed"
+                        else "The execution status does not show a completed pass, so the outage may be real."
+                    )
                 ),
                 contributing_factors=[
                     "gsda does not merge the CCSDS aperture with the KSAT aperture, "
@@ -692,9 +757,30 @@ def _handover(
     if not lines:
         return None
     band_word = "X-band " if bands == {"X"} else ""
+    durations = [overlap.overlap_seconds for overlap in overlaps if len(overlap.contact_ids) == 2]
+    elevations: list[float] = []
+    for overlap in overlaps:
+        for contact_id in overlap.contact_ids:
+            found = by_contact.get(contact_id)
+            if found is None:
+                continue
+            elevations.extend(
+                member.elevation
+                for member in found.members
+                if member.contact_id == contact_id and member.elevation is not None
+            )
+    low_el = min(elevations) if elevations else None
+    span = ""
+    if durations:
+        span = f" Overlaps run {min(durations):.0f}-{max(durations):.0f} s"
+        if low_el is not None:
+            span += f", and one side is as low as {low_el:.1f} deg"
+        span += ", which is acquisition time rather than payload data."
     summary = (
-        f"{len(lines)} open {band_word}handovers remain on the schedule. "
-        f"Shortening the slower contact gives up {gb(total)}, which is not in the accounted loss."
+        f"{len(lines)} open {band_word}handovers. "
+        f"Under a steered beam, shortening the slower side gives up at most {gb(total)}. "
+        f"That is an upper bound.{span} An isoflux antenna would make them non-events. "
+        "Not in the accounted loss."
     )
     return Incident(
         id=alloc("handover", overlaps[0].start),
@@ -706,19 +792,23 @@ def _handover(
         ended_at=overlaps[-1].end,
         satellites=sorted(satellites),
         root_cause=(
-            "One spacecraft is booked on two apertures at once, on the same band. "
-            "The X-band antenna is directional, and Troll and Punta Arenas can both "
-            "see these southern passes. gsda marks the overlap a conflict when the "
-            "band matches and the pass is not already historical."
+            "One spacecraft is booked on two sites at once, on the same band. "
+            "Under the steered-beam assumption those sites are not in one footprint, "
+            "so one of the two contacts cannot take payload data during the overlap. "
+            "An isoflux antenna would make the same overlaps non-events. "
+            "gsda marks them a conflict when the band matches and the pass is not already historical."
         ),
         contributing_factors=[
             "Every one of these is still scheduled, so none of the bytes are in the loss total.",
-            "The at-risk figure shortens the slower contact by the overlap and keeps the faster one.",
-            "The recorder stress case does the opposite (drops the faster side) and is only a fill check.",
+            f"{gb(total)} shortens the slower contact by the overlap and keeps the faster one. "
+            "It is an upper bound, not data already lost: the overlaps are tens of seconds "
+            "and one side is often near the mask.",
+            "The recorder stress case drops the faster side instead, and is only a fill check.",
         ],
         impact_prose=(
-            f"An edit that shortens the slower side gives up {gb(total)}. "
-            "Leaving both committed can lose the faster side instead, which is more. "
+            f"Upper bound if the steered beam can serve only one site: {gb(total)}. "
+            "Leaving both committed can lose the faster side instead, which is more, "
+            "and still only for those seconds of overlap. "
             "Either way it is future schedule, not downlink already lost."
         ),
         fix=(
@@ -904,10 +994,20 @@ def _monotonic_elevation(samples: list[LinkEvent]) -> bool:
     return all(right >= left for left, right in itertools.pairwise(elevations))
 
 
-def _gap_s(member: Member) -> float:
-    if not member.rate_bps:
-        return 0.0
-    return member.accounted_loss() * 8.0 / member.rate_bps
+def _plausible_lock(event: LinkEvent) -> bool:
+    """A locked sample this replay is willing to treat as evidence."""
+    if event.carrier_locked is not True or event.rssi_dbm is None:
+        return False
+    return event.eb_n0_db is None or event.eb_n0_db >= MIN_LOCKED_EB_N0_DB
+
+
+def _implausible_lock(event: LinkEvent) -> bool:
+    """Marked locked, but Eb/N0 is below a practical coded-link threshold."""
+    return (
+        event.carrier_locked is True
+        and event.eb_n0_db is not None
+        and event.eb_n0_db < MIN_LOCKED_EB_N0_DB
+    )
 
 
 def _el(member: Member) -> str:

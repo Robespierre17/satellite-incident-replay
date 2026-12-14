@@ -25,9 +25,22 @@ IMAGING_RATE_BPS = 400_000_000
 COLLECT_SECONDS = 360.0
 INITIAL_FILL_FRACTION = 0.45
 # Successful fixture passes land near 90% of information-rate capacity.
+# Physical loss is the shortfall below this fraction, not below a full-rate window.
 NOMINAL_PLAYBACK_FRACTION = 0.90
 # S-band TT&C in this timeline is 1.5 Mbit/s. Payload X-band is 150 or 320.
 PAYLOAD_RATE_FLOOR_BPS = 10_000_000
+
+# The operator's own CCSDS plan. Matching it to a portal booking is not a second invoice.
+PLAN_PROVIDER = "ccsds-simple-schedule"
+# A commercial pair shorter than this, or below this elevation, is not a booking we count as paid.
+MIN_BOOKING_DURATION_S = 120.0
+MIN_BOOKING_ELEVATION_DEG = 10.0
+# Practical coded X-band (DVB-S2 / CCSDS) does not close below this Eb/N0.
+MIN_LOCKED_EB_N0_DB = 4.0
+
+# Helios is modeled as one-shot X-band playback. Most EO missions retransmit from
+# the recorder; set this false and the shortfall is late, not missing.
+ONE_SHOT_PLAYBACK = True
 
 # Used only to decide whether another dish can take a moved pass.
 SETUP_SECONDS = 180.0
@@ -75,6 +88,24 @@ def collect_seconds_for_bytes(nbytes: float) -> float:
     return nbytes * 8.0 / IMAGING_RATE_BPS
 
 
+def _playback_assumption() -> str:
+    """One sentence that follows ONE_SHOT_PLAYBACK."""
+    if ONE_SHOT_PLAYBACK:
+        mode = (
+            "X-band playback is one-shot. A hole is missing unless another provider "
+            "report of the same pass holds the bytes."
+        )
+    else:
+        mode = "X-band playback is replayed from the recorder, so a hole is late rather than gone."
+    return (
+        f"{mode} ONE_SHOT_PLAYBACK selects which of those applies. Most Earth-observation "
+        "missions retransmit. gsda's accounted loss stays full-rate capacity minus received "
+        "bytes on each failed or partial report. Actually missing, when playback is one-shot, "
+        f"is only the shortfall below {NOMINAL_PLAYBACK_FRACTION:.0%} of that capacity. "
+        "The rest of the gap down from full rate is the same margin as a successful pass."
+    )
+
+
 def assumption_lines() -> list[str]:
     """Sentences printed by ``sire assumptions`` and embedded in the HTML page."""
     period_min = period_seconds() / 60.0
@@ -114,11 +145,22 @@ def assumption_lines() -> list[str]:
             "information-rate capacity, the fraction the fixture uses for a success. "
             "S-band at 1.5 Mbit/s is TT&C and does not touch the recorder."
         ),
+        _playback_assumption(),
         (
-            "X-band playback is one-shot. A hole in a file is missing unless another "
-            "provider report of the same pass group holds the bytes. The headline loss "
-            "is gsda's rule: for each failed or partial contact, information-rate "
-            "capacity of the planned window minus reported bytes, summed per report."
+            "The X-band payload antenna is modeled as a steered beam, not isoflux. "
+            f"At about {altitude_km:.0f} km a narrow beam still covers tens of km on the "
+            "ground, so two dishes at one site both see the carrier. Two sites thousands "
+            "of km apart are not in one beam. An isoflux antenna would make same-spacecraft "
+            "handovers non-events. The handover byte figure is an upper bound under the "
+            "steered-beam model: those overlaps are short and one side is often near the mask, "
+            "which is acquisition time rather than payload data."
+        ),
+        (
+            "Paid twice means two commercial networks on one pass that lasts at least "
+            f"{MIN_BOOKING_DURATION_S:.0f} s and reaches at least "
+            f"{MIN_BOOKING_ELEVATION_DEG:.0f} deg. "
+            "The operator CCSDS plan matched to one portal booking is the same reservation, "
+            "not a second invoice. Svalbard in this timeline has one network."
         ),
         (
             "A product stays held while duplicate_status_disagreement is still in the "
