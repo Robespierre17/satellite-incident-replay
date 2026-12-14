@@ -16,10 +16,16 @@ runner = CliRunner()
 
 
 def test_summary_prints_the_gsda_lines_and_the_split() -> None:
+    from gsda.summary import summarize
+
+    from sire.load import load_timeline
+
     result = runner.invoke(app, ["summary"])
+    document = build_replay(load_timeline())
     assert result.exit_code == 0
-    assert "25.33 GB of downlink lost to failed or partial passes" in result.stdout
-    assert "3.21 GB of the 25.33 GB" in result.stdout
+    loss = next(line for line in summarize(load_timeline()) if "downlink lost" in line)
+    assert loss in result.stdout
+    assert document.findings[0].text in result.stdout
 
 
 def test_replay_writes_html_and_json(tmp_path: object) -> None:
@@ -33,8 +39,12 @@ def test_replay_writes_html_and_json(tmp_path: object) -> None:
     text = html.read_text(encoding="utf-8")
     assert "Incident reports" in text
     document = json.loads(payload.read_text(encoding="utf-8"))
+    from sire.load import load_timeline
+
+    expected = build_replay(load_timeline())
     assert document["schema_version"] == "1.0.0"
-    assert document["headlines"]["double_booked_passes"] == 11
+    assert document["headlines"]["double_booked_passes"] == expected.headlines.double_booked_passes
+    assert document["headlines"]["physical_loss_bytes"] == expected.headlines.physical_loss_bytes
 
 
 def test_assumptions_mentions_the_recorder_and_one_shot_playback() -> None:

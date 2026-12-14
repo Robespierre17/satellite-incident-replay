@@ -6,11 +6,11 @@ from collections import defaultdict
 from datetime import UTC, datetime
 
 import gsda
-from gsda.models import CanonicalDataset, ContactStatus, OverlapDisposition
+from gsda.models import CanonicalDataset, ContactStatus, OverlapDisposition, OverlapKind
 from gsda.summary import summarize
 
 from sire.assumptions import GSDA_COMMIT, SSR_CAPACITY_BYTES, assumption_lines
-from sire.checks import recorder_check, safe_mode_check
+from sire.checks import link_sample_check, recorder_check, safe_mode_check
 from sire.clock import local_time_check
 from sire.facts import (
     PassGroup,
@@ -63,6 +63,7 @@ def build_replay(dataset: CanonicalDataset) -> ReplayDocument:
         local_time_check(dataset),
         recorder_check(dataset, groups),
         safe_mode_check(dataset),
+        link_sample_check(dataset),
     ]
     events = [
         ReplayEvent(
@@ -103,7 +104,13 @@ def build_replay(dataset: CanonicalDataset) -> ReplayDocument:
 
 def _findings(headlines: HeadlineNumbers, incidents: list[Incident]) -> list[Finding]:
     rows = [
-        Finding(text=_loss_split(headlines.accounted_loss_bytes, headlines.physical_loss_bytes))
+        Finding(
+            text=_lede(
+                headlines.accounted_loss_bytes,
+                headlines.physical_loss_bytes,
+                incidents,
+            )
+        )
     ]
     by_kind: dict[str, list[Incident]] = defaultdict(list)
     for incident in incidents:
@@ -114,21 +121,35 @@ def _findings(headlines: HeadlineNumbers, incidents: list[Incident]) -> list[Fin
     return rows
 
 
-def _loss_split(accounted: float, physical: float) -> str:
+def _lede(accounted: float, missing: float, incidents: list[Incident]) -> str:
+    """The sentence at the top of the page. Accounted loss stays gsda's number."""
     if accounted <= 0:
         return "No failed or partial contact, so the accounted downlink loss is zero."
-    other = accounted - physical
-    if physical <= 1.0:
-        return (
-            f"The {gb(accounted)} accounted loss was received on another report of the same pass. "
-            "Nothing is missing from the archive."
-        )
-    if other <= 1.0:
-        return f"The {gb(accounted)} accounted loss is missing from the archive."
-    return (
-        f"{gb(physical)} of the {gb(accounted)} accounted loss is missing from the archive. "
-        f"{gb(other)} was received on another report of the same pass."
-    )
+    short = next((item for item in incidents if item.kind == "playback_shortfall"), None)
+    phrase = ""
+    if short is not None and missing > 0:
+        count = max(len(short.lines), 1)
+        station = short.title.split(" on ")[-1] if " on " in short.title else short.title
+        noun = "frame-sync hole" if "frame sync" in short.title.lower() else "playback hole"
+        if count != 1:
+            noun += "s"
+        phrase = f" ({count} {noun} on {station})"
+    disagreements = [
+        item
+        for item in incidents
+        if item.kind == "status_disagreement"
+        and item.impact.physical_loss_bytes == 0
+        and item.impact.accounted_loss_bytes > 0
+    ]
+    if len(disagreements) == 1:
+        rest = " The rest is one pass reported twice."
+    elif disagreements:
+        rest = " The rest was received on another report of the same passes."
+    elif missing <= 0:
+        rest = " Nothing in the archive is gone beyond a second report of the same pass."
+    else:
+        rest = ""
+    return f"Headline: {gb(accounted)} lost. Actually missing: {gb(missing)}{phrase}.{rest}"
 
 
 def _recorder_rows(
@@ -163,7 +184,10 @@ def _days(dataset: CanonicalDataset, groups: list[PassGroup]) -> list[DayTally]:
             partial[key] += 1
     conflict: dict[str, float] = defaultdict(float)
     for overlap in dataset.overlaps:
-        if overlap.disposition is not OverlapDisposition.CONFLICT:
+        if (
+            overlap.kind is not OverlapKind.STATION_CONFLICT
+            or overlap.disposition is not OverlapDisposition.CONFLICT
+        ):
             continue
         conflict[day_key(overlap.start)] += overlap.overlap_seconds
     keys = sorted(set(physical) | set(failed) | set(partial) | set(conflict))

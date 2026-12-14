@@ -70,6 +70,8 @@ class Incident(ApiModel):
     timeline: list[TimelineEntry]
     lines: list[str] = Field(default_factory=list)
     line_heading: str | None = None
+    secondary_lines: list[str] = Field(default_factory=list)
+    secondary_heading: str | None = None
     evidence: list[str] = Field(default_factory=list)
     causal_parent: str | None = None
 

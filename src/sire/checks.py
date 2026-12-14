@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import itertools
 
-from gsda.models import CanonicalDataset, ContactStatus
+from gsda.models import CanonicalDataset, ContactStatus, LinkEvent
 
 from sire.assumptions import (
+    MIN_LOCKED_EB_N0_DB,
     RECORDER_WATCH_RATIO,
     SAFE_MODE_GAP_ORBITS,
     SSR_CAPACITY_BYTES,
@@ -135,6 +136,40 @@ def safe_mode_check(dataset: CanonicalDataset) -> Check:
             "inside three orbits. Both buses kept taking contacts through the failures."
         ),
         metrics={"max_gap_seconds": worst},
+    )
+
+
+def link_sample_check(dataset: CanonicalDataset) -> Check:
+    """Flag locked samples below a practical coded-link Eb/N0. Do not treat them as evidence."""
+    flagged = [event for event in dataset.link_events if _below_lock_threshold(event)]
+    if not flagged:
+        return Check(
+            id="link-samples",
+            title="Locked Eb/N0",
+            status="clear",
+            detail=(f"No sample is marked locked below {MIN_LOCKED_EB_N0_DB:.0f} dB Eb/N0."),
+        )
+    lowest = min(event.eb_n0_db for event in flagged if event.eb_n0_db is not None)
+    return Check(
+        id="link-samples",
+        title="Locked Eb/N0",
+        status="watch",
+        detail=(
+            f"{len(flagged)} sample(s) are marked carrier locked with Eb/N0 below "
+            f"{MIN_LOCKED_EB_N0_DB:.0f} dB (lowest {lowest:.1f} dB). "
+            "A high-rate coded link does not close there, so those samples are not used "
+            "as evidence. The values are in the gsda fixture; the generator should not "
+            "mark them locked."
+        ),
+        metrics={"flagged_locks": float(len(flagged)), "lowest_eb_n0_db": lowest},
+    )
+
+
+def _below_lock_threshold(event: LinkEvent) -> bool:
+    return (
+        event.carrier_locked is True
+        and event.eb_n0_db is not None
+        and event.eb_n0_db < MIN_LOCKED_EB_N0_DB
     )
 
 

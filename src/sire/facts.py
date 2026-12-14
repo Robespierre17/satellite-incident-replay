@@ -16,7 +16,13 @@ from gsda.models import (
 )
 from gsda.sites import resolve_site
 
-from sire.assumptions import PAYLOAD_RATE_FLOOR_BPS
+from sire.assumptions import (
+    MIN_BOOKING_DURATION_S,
+    MIN_BOOKING_ELEVATION_DEG,
+    NOMINAL_PLAYBACK_FRACTION,
+    PAYLOAD_RATE_FLOOR_BPS,
+    PLAN_PROVIDER,
+)
 
 _NOT_BOOKED = frozenset({ContactStatus.CANCELLED.value, ContactStatus.FAILED_TO_SCHEDULE.value})
 _EXECUTED = frozenset(
@@ -134,12 +140,41 @@ class Member:
     def payload(self) -> bool:
         return self.rate_bps is not None and self.rate_bps >= PAYLOAD_RATE_FLOOR_BPS
 
+    def capacity_bytes(self) -> float:
+        if self.rate_bps is None:
+            return 0.0
+        return self.rate_bps * self.duration_s / 8.0
+
     def accounted_loss(self) -> float:
+        """gsda's rule: full information-rate capacity minus received bytes."""
         if self.status not in _LOST or self.rate_bps is None:
             return 0.0
-        capacity = self.rate_bps * self.duration_s / 8.0
         received = float(self.volume_bytes or 0)
-        return max(0.0, capacity - received)
+        return max(0.0, self.capacity_bytes() - received)
+
+    def physical_loss(self) -> float:
+        """Shortfall below the nominal playback fraction.
+
+        Successful passes in this fixture land near that fraction. The margin
+        down from a full-rate window is not a hole.
+        """
+        if self.status not in _LOST or self.rate_bps is None:
+            return 0.0
+        nominal = NOMINAL_PLAYBACK_FRACTION * self.capacity_bytes()
+        received = float(self.volume_bytes or 0)
+        return max(0.0, nominal - received)
+
+    def hole_seconds(self) -> float:
+        """Seconds at the information rate equal to :meth:`physical_loss`."""
+        if not self.rate_bps:
+            return 0.0
+        return self.physical_loss() * 8.0 / self.rate_bps
+
+    def below_booking_minimum(self) -> bool:
+        """Too short, or too low, to count as a pass that was paid for."""
+        if self.duration_s < MIN_BOOKING_DURATION_S:
+            return True
+        return self.elevation is not None and self.elevation < MIN_BOOKING_ELEVATION_DEG
 
 
 class PassGroup:
@@ -190,9 +225,29 @@ class PassGroup:
     def executed(self) -> bool:
         return any(member.status in _EXECUTED for member in self.members)
 
+    def booked_members(self) -> list[Member]:
+        return [member for member in self.members if member.status not in _NOT_BOOKED]
+
+    def commercial_booked(self) -> list[Member]:
+        """Bookings on a network that invoices, not the operator's own plan."""
+        return [member for member in self.booked_members() if member.provider != PLAN_PROVIDER]
+
+    def below_booking_minimum(self) -> bool:
+        return physical_report(self).below_booking_minimum()
+
+    def commercial_pair(self) -> bool:
+        return len({member.provider for member in self.commercial_booked()}) >= 2
+
     def double_booked(self) -> bool:
-        booked = [member for member in self.members if member.status not in _NOT_BOOKED]
-        return len({member.provider for member in booked}) >= 2
+        """Paid twice: two commercial providers, and the pass meets the booking minimum."""
+        return self.commercial_pair() and not self.below_booking_minimum()
+
+    def plan_matched(self) -> bool:
+        """Operator plan plus one commercial booking of the same pass. Not a second invoice."""
+        providers = {member.provider for member in self.booked_members()}
+        if PLAN_PROVIDER not in providers:
+            return False
+        return len(providers - {PLAN_PROVIDER}) == 1
 
     def lost_members(self) -> tuple[Member, ...]:
         return tuple(member for member in self.members if member.status in _LOST)

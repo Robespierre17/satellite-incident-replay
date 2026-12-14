@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from html import escape
 
 from sire.formatutil import amount, gb, minutes_label, stamp_short
@@ -120,9 +121,10 @@ def _span(document: ReplayDocument) -> str:
 def _tiles(document: ReplayDocument) -> str:
     numbers = document.headlines
     tiles = [
+        (gb(numbers.accounted_loss_bytes), "accounted downlink loss"),
+        (gb(numbers.physical_loss_bytes), "actually missing"),
         (str(numbers.double_booked_passes), "passes paid twice"),
         (str(numbers.maintenance_collisions), "maintenance collision"),
-        (gb(numbers.accounted_loss_bytes), "accounted downlink loss"),
         (minutes_label(numbers.conflict_seconds), "antenna conflict"),
     ]
     cells = "".join(
@@ -157,7 +159,8 @@ def _chart(document: ReplayDocument) -> str:
     svg, legend = _svg(document.recorder, document.recorder_capacity_bytes)
     caption = (
         f"Synthesized payload recorder, {gb(document.recorder_capacity_bytes)} capacity. "
-        "The dashed line is full. The trace assumes every scheduled playback happens."
+        "Grey dashes are full. The amber dashes are 90% of capacity, the nominal playback. "
+        "Day numbers are UTC. The trace assumes every scheduled playback happens."
     )
     return (
         "<h2>Recorder</h2>"
@@ -173,27 +176,55 @@ def _svg(samples: list[RecorderSample], capacity: float) -> tuple[str, str]:
     start = min(sample.at for sample in samples)
     end = max(sample.at for sample in samples)
     span = max((end - start).total_seconds(), 1.0)
-    width, height = 360.0, 96.0
+    width, height = 360.0, 128.0
+    left, right, top, bottom = 52.0, 6.0, 8.0, 18.0
+    plot_w = width - left - right
+    plot_h = height - top - bottom
+
+    def y_of(fraction: float) -> float:
+        return top + (1.0 - fraction) * plot_h
+
+    def x_of(moment: datetime) -> float:
+        return left + (moment - start).total_seconds() / span * plot_w
+
     colors = ["#1e4d7b", "#a15c07", "#1f6b3a"]
-    lines: list[str] = []
+    parts: list[str] = [
+        f'<line x1="{left:.1f}" y1="{y_of(1):.1f}" x2="{width - right:.1f}" y2="{y_of(1):.1f}" stroke="#c4bdb2" stroke-dasharray="3 3"/>',
+        f'<line x1="{left:.1f}" y1="{y_of(0.9):.1f}" x2="{width - right:.1f}" y2="{y_of(0.9):.1f}" stroke="#8a5a12" stroke-dasharray="2 3"/>',
+    ]
     legend: list[str] = []
     for index, (name, rows) in enumerate(sorted(by_name.items())):
         points: list[str] = []
         for row in rows:
-            x = (row.at - start).total_seconds() / span * width
-            y = height - 4 - (row.fill_bytes / capacity) * (height - 8)
-            points.append(f"{x:.2f},{y:.2f}")
+            points.append(f"{x_of(row.at):.2f},{y_of(row.fill_bytes / capacity):.2f}")
         color = colors[index % len(colors)]
-        lines.append(
+        parts.append(
             f'<polyline fill="none" stroke="{color}" stroke-width="1.6" points="{" ".join(points)}"/>'
         )
         legend.append(
             f'<span><i class="swatch" style="background:{color}"></i>{escape(name)}</span>'
         )
-    guide = f'<line x1="0" y1="4" x2="{width:.0f}" y2="4" stroke="#c4bdb2" stroke-dasharray="3 3"/>'
+    for fraction, label in (
+        (1.0, f"{capacity / 1e9:.0f} GB"),
+        (0.9, "90%"),
+        (0.0, "0"),
+    ):
+        parts.append(
+            f'<text x="{left - 4:.1f}" y="{y_of(fraction) + 3:.1f}" text-anchor="end" '
+            f'font-size="8" fill="#5c564c">{escape(label)}</text>'
+        )
+    cursor = start.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    if cursor < start:
+        cursor += timedelta(days=1)
+    while cursor <= end:
+        parts.append(
+            f'<text x="{x_of(cursor):.1f}" y="{height - 4:.1f}" text-anchor="middle" '
+            f'font-size="8" fill="#5c564c">{cursor:%d}</text>'
+        )
+        cursor += timedelta(days=1)
     svg = (
         f'<svg viewBox="0 0 {width:.0f} {height:.0f}" role="img" aria-label="Recorder fill">'
-        f"{guide}{''.join(lines)}</svg>"
+        f"{''.join(parts)}</svg>"
     )
     return svg, "".join(legend)
 
@@ -213,7 +244,7 @@ def _days(document: ReplayDocument) -> str:
         if day.payload_received_bytes:
             bits.append(f"{amount(day.payload_received_bytes)} down")
         if day.conflict_seconds:
-            bits.append(f"{minutes_label(day.conflict_seconds)} conflict")
+            bits.append(f"{minutes_label(day.conflict_seconds)} station conflict")
         rows.append(f"<li><b>{escape(day.label)}</b><span>{escape(', '.join(bits))}</span></li>")
     return f'<h2>Week</h2><ul class="days">{"".join(rows)}</ul>'
 
@@ -232,11 +263,8 @@ def _incident(incident: Incident) -> str:
         f"<li><time>{escape(stamp_short(entry.at))}</time><span>{escape(entry.text)}</span></li>"
         for entry in incident.timeline
     )
-    extra = ""
-    if incident.lines:
-        heading = incident.line_heading or "Details"
-        items = "".join(f"<li>{escape(line)}</li>" for line in incident.lines)
-        extra = f"<details><summary>{escape(heading)}</summary><ul>{items}</ul></details>"
+    extra = _detail_list(incident.line_heading, incident.lines)
+    extra += _detail_list(incident.secondary_heading, incident.secondary_lines)
     return (
         f'<article id="{escape(incident.id, quote=True)}" class="{state}">'
         f'<p class="badge {state}">{escape(state)} · {escape(_KIND.get(incident.kind, incident.kind))}</p>'
@@ -249,6 +277,14 @@ def _incident(incident: Incident) -> str:
         f"<h4>Fix</h4><p>{escape(incident.fix)}</p>"
         f"{extra}</article>"
     )
+
+
+def _detail_list(heading: str | None, lines: list[str]) -> str:
+    if not lines:
+        return ""
+    label = heading or "Details"
+    items = "".join(f"<li>{escape(line)}</li>" for line in lines)
+    return f"<details><summary>{escape(label)}</summary><ul>{items}</ul></details>"
 
 
 def _checks(document: ReplayDocument) -> str:
