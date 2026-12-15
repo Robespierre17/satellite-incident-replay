@@ -1,5 +1,7 @@
 ![Helios week replay](examples/replay.png)
 
+Live demo: https://robespierre17.github.io/satellite-incident-replay/
+
 Helios Imaging, 18-24 Jan 2027, replayed from the [gsda](https://github.com/Robespierre17/ground-system-data-adapter) timeline. The accounted headline stays gsda's. The page leads with what is actually missing.
 
 ## Run it
